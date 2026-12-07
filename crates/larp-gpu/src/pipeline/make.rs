@@ -229,6 +229,12 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    /// Whether it is a 3D mesh-shader graphics pipeline (recurring world
+    /// geometry, never a one-time 2D LUT or decoration bake pass).
+    fn is_mesh(&self) -> bool {
+        self.shaders.iter().any(|s| s.stage == "mesh")
+    }
+
 
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
@@ -505,12 +511,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        let is_mesh = p.is_mesh();
+        let multi_drop_mesh = pipeline_wait_multi_drop();
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
+            is_mesh,
             p.dropped_once.load(Ordering::Relaxed),
             pipeline_wait_budget(),
             quad_variant_waits(),
+            multi_drop_mesh,
         ) {
             BudgetedWait::SkipQuadVariant => {
                 // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
@@ -520,10 +530,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() {
+                if !(is_mesh && multi_drop_mesh) && p.made.get().is_none() {
                     // This pipeline has now lost a draw to the budget once;
                     // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
+                    // one-time draw can only be lost once, never forever (#335).
+                    // Only non-lasting 3D mesh pipelines with explicit
+                    // `LARP_PIPELINE_WAIT_MULTI_DROP=1` stay budgeted across frames.
                     p.dropped_once.store(true, Ordering::Relaxed);
                 }
             }
@@ -558,9 +570,11 @@ enum BudgetedWait {
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
+    is_mesh: bool,
     dropped_once: bool,
     budget: Option<Duration>,
     quad_variant_waits: bool,
+    multi_drop_mesh: bool,
 ) -> BudgetedWait {
     if lasting {
         return BudgetedWait::DefaultPath;
@@ -569,10 +583,32 @@ fn budgeted_wait(
         return BudgetedWait::SkipQuadVariant;
     }
     match budget {
-        Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        Some(_) if is_quad_variant => BudgetedWait::SkipQuadVariant,
+        Some(d) if (is_mesh && multi_drop_mesh) || !dropped_once => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
+}
+
+fn parse_wait_multi_drop(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Experimental opt-in (`LARP_PIPELINE_WAIT_MULTI_DROP=1`, off by default):
+/// keeps non-lasting 3D mesh graphics pipelines on `LARP_PIPELINE_WAIT_MS`
+/// across frames instead of falling back to an unbounded wait after the first
+/// miss.
+fn pipeline_wait_multi_drop() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_wait_multi_drop(std::env::var("LARP_PIPELINE_WAIT_MULTI_DROP").ok().as_deref());
+        if on {
+            tracing::info!(
+                "pipelines: non-lasting mesh pipelines stay on the per-frame wait budget across frames \
+                 (LARP_PIPELINE_WAIT_MULTI_DROP=1)"
+            );
+        }
+        on
+    })
 }
 
 /// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
@@ -619,6 +655,10 @@ fn pipeline_wait_budget() -> Option<Duration> {
 /// being made. On where the title's watchdog can be fed
 /// ([`feed_watchdog_at`]: this build of the title); otherwise the frame's
 /// budget ([`wait`]) and the waits past it ([`wait_lasting`]).
+///
+/// Applies on [`BudgetedWait::DefaultPath`]: an explicit opt-in
+/// `LARP_PIPELINE_WAIT_MS` budget takes precedence for eligible non-lasting
+/// graphics pipelines (see [`budgeted_wait`]).
 ///
 /// Two cold runs dropped the first frames of work the title
 /// sets up once and then carries from frame to frame (hair strands, the
@@ -2072,23 +2112,95 @@ mod tests {
         // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
         for lasting in [false, true] {
             for is_quad in [false, true] {
-                for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
+                for is_mesh in [false, true] {
+                    for dropped_once in [false, true] {
+                        for multi_drop in [false, true] {
+                            assert_eq!(
+                                budgeted_wait(lasting, is_quad, is_mesh, dropped_once, None, true, multi_drop),
+                                BudgetedWait::DefaultPath
+                            );
+                        }
+                    }
                 }
             }
         }
-        // Lasting pipelines keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
+        // Lasting pipelines keep the default wait path (even with mesh + multi-drop).
+        assert_eq!(budgeted_wait(true, false, false, false, b, true, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, true, false, false, b, true, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, true, false, b, true, true), BudgetedWait::DefaultPath);
         // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, false, false, b, true, false), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, false, true, b, true, false), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, true, true, b, true, true), BudgetedWait::SkipQuadVariant);
         // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
         assert_eq!(
-            budgeted_wait(false, false, false, b, true),
+            budgeted_wait(false, false, false, false, b, true, false),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, false, true, b, true, false), BudgetedWait::DefaultPath);
+        // Without LARP_PIPELINE_WAIT_MULTI_DROP=1, mesh pipelines also keep the single-drop guard.
+        assert_eq!(
+            budgeted_wait(false, false, true, false, b, true, false),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(budgeted_wait(false, false, true, true, b, true, false), BudgetedWait::DefaultPath);
+    }
+
+    #[test]
+    fn mesh_multi_drop_requires_opt_in_and_keeps_2d_and_lasting_guarded() {
+        assert!(!parse_wait_multi_drop(None));
+        assert!(!parse_wait_multi_drop(Some("")));
+        assert!(!parse_wait_multi_drop(Some("0")));
+        assert!(!parse_wait_multi_drop(Some("off")));
+        assert!(!parse_wait_multi_drop(Some("false")));
+        assert!(parse_wait_multi_drop(Some("1")));
+        assert!(parse_wait_multi_drop(Some(" true ")));
+        assert!(parse_wait_multi_drop(Some("ON")));
+        assert!(parse_wait_multi_drop(Some("yes")));
+
+        let mk = |stages: &[(&'static str, &str)]| {
+            let shaders = stages
+                .iter()
+                .map(|&(stage, hash)| {
+                    Arc::new(Shader {
+                        stage,
+                        hash: hash.to_owned(),
+                        container: Default::default(),
+                        translated: OnceLock::new(),
+                        quad: OnceLock::new(),
+                    })
+                })
+                .collect();
+            Pending::new(shaders, None)
+        };
+
+        let mesh_ps = mk(&[("mesh", "8f690b0f5dbbce02"), ("pixel", "271a87c54ac648a5")]);
+        let amp_mesh_ps = mk(&[
+            ("amplification", "1111111111111111"),
+            ("mesh", "2222222222222222"),
+            ("pixel", "3333333333333333"),
+        ]);
+        let vert_ps = mk(&[("vertex", "aaaaaaaaaaaaaaaa"), ("pixel", "bbbbbbbbbbbbbbbb")]);
+        let bake_ps = mk(&[("vertex", "aaaaaaaaaaaaaaaa"), ("pixel", crate::draw::BAKE_PIXEL_SHADERS[0])]);
+        let compute = mk(&[("compute", "cccccccccccccccc")]);
+
+        assert!(mesh_ps.is_mesh() && !mesh_ps.lasting());
+        assert!(amp_mesh_ps.is_mesh() && !amp_mesh_ps.lasting());
+        assert!(!vert_ps.is_mesh() && !vert_ps.lasting());
+        assert!(!bake_ps.is_mesh() && bake_ps.lasting());
+        assert!(!compute.is_mesh() && compute.lasting());
+
+        let b = Some(Duration::from_millis(8));
+        // With LARP_PIPELINE_WAIT_MULTI_DROP=1 + budget:
+        // - 3D mesh pipelines stay budgeted across repeated drops,
+        assert_eq!(budgeted_wait(false, false, true, false, b, false, true), BudgetedWait::Wait(Duration::from_millis(8)));
+        assert_eq!(budgeted_wait(false, false, true, true, b, false, true), BudgetedWait::Wait(Duration::from_millis(8)));
+        // - non-mesh 2D pipelines still keep the #335 dropped_once full-wait guard,
+        assert_eq!(budgeted_wait(false, false, false, false, b, false, true), BudgetedWait::Wait(Duration::from_millis(8)));
+        assert_eq!(budgeted_wait(false, false, false, true, b, false, true), BudgetedWait::DefaultPath);
+        // - lasting pipelines always take DefaultPath.
+        assert_eq!(budgeted_wait(true, false, true, false, b, false, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, false, false, b, false, true), BudgetedWait::DefaultPath);
     }
 
     #[test]
@@ -2104,17 +2216,27 @@ mod tests {
     fn quad_mask_variants_are_not_waited_for_by_default() {
         let b = Some(Duration::from_millis(8));
         for budget in [None, b] {
-            for dropped_once in [false, true] {
-                assert_eq!(budgeted_wait(false, true, dropped_once, budget, false), BudgetedWait::SkipQuadVariant);
-                // A lasting variant (a bake target) keeps the default wait.
-                assert_eq!(budgeted_wait(true, true, dropped_once, budget, false), BudgetedWait::DefaultPath);
+            for is_mesh in [false, true] {
+                for dropped_once in [false, true] {
+                    for multi_drop in [false, true] {
+                        assert_eq!(
+                            budgeted_wait(false, true, is_mesh, dropped_once, budget, false, multi_drop),
+                            BudgetedWait::SkipQuadVariant
+                        );
+                        // A lasting variant (a bake target) keeps the default wait.
+                        assert_eq!(
+                            budgeted_wait(true, true, is_mesh, dropped_once, budget, false, multi_drop),
+                            BudgetedWait::DefaultPath
+                        );
+                    }
+                }
             }
         }
         // Other pipelines are unchanged by it.
-        assert_eq!(budgeted_wait(false, false, false, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, false, false, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, false, false, None, false, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, false, false, None, false, false), BudgetedWait::DefaultPath);
         assert_eq!(
-            budgeted_wait(false, false, false, b, false),
+            budgeted_wait(false, false, false, false, b, false, false),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
     }
